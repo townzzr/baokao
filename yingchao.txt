@@ -1,0 +1,632 @@
+// RE0 (re0.me) 每日登录 + 签到 Worker v4
+// 单文件，粘贴到 Cloudflare Worker 部署即可，不需要 KV/D1/R2。
+//
+// 后台配置（Worker -> 设置 -> 变量和机密）：
+//   RE0_USERNAME   必填，用户名或邮箱（建议用机密）
+//   RE0_PASSWORD   必填，密码（机密，不要写进代码）
+//   RUN_TOKEN      建议填，手动触发 /run 时的口令（机密）；不填则 /run 禁用
+//   RE0_COOKIE     可选，浏览器里已登录的 Cookie 整串（机密）。
+//                  填了会先用 Cookie 签到，失效再自动用账号密码登录。
+//                  账号密码登录被盾拦时，这是最稳的兜底。
+//   RE0_GAMBLE     可选，填 "true" 开启赌狗签到，默认普通签到
+//   TG_BOT_TOKEN   可选，填了且同时填 TG_CHAT_ID 时，结果推送到 Telegram
+//   TG_CHAT_ID     可选，同上
+//
+// 定时：Worker -> 设置 -> 触发器 -> Cron 触发器，添加：
+//   0 0 * * *        （UTC 0 点 = 北京时间早上 8 点，每天一次）
+//
+// 手动测试：部署后访问
+//   https://你的Worker域名/health          看配置是否齐全（不泄露内容）
+//   https://你的Worker域名/run?token=你的RUN_TOKEN   立刻跑一次登录+签到
+//   https://你的Worker域名/debug?token=你的RUN_TOKEN 诊断登录页结构（不涉及账号密码）
+//
+// 原理：RE0 是 Next.js 站点，登录/签到走 Server Action。
+// 脚本每次运行时先抓登录页/首页的 JS chunk，动态扫描出当次的
+// Next-Action ID（站点更新换 ID 也不怕），再带 Cookie 完成登录与签到。
+// 若站点对 Worker 出口 IP 弹 Cloudflare 盾（Just a moment），
+// 纯 Worker 过不了盾，日志/结果会明确报 cf_shield，这时改用 RE0_COOKIE 兜底。
+
+const BASE = "https://re0.me";
+const UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+  "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const VERSION = 4;
+
+class CheckinError extends Error {
+  constructor(code, message, debug) {
+    super(message);
+    this.code = code;
+    this.debug = debug || null;
+  }
+}
+
+// 把响应片段里的账号密码抹掉再回显，防止截图外泄
+function redact(text, secrets) {
+  let out = String(text || "");
+  for (const s of secrets) {
+    if (s && s.length >= 2) out = out.split(s).join("***");
+  }
+  return out.slice(0, 600);
+}
+
+// ---------- Cookie 罐 ----------
+class CookieJar {
+  constructor() {
+    this.map = new Map();
+  }
+  setFromHeaders(headers) {
+    let list = [];
+    if (typeof headers.getSetCookie === "function") {
+      list = headers.getSetCookie();
+    } else {
+      const raw = headers.get("set-cookie");
+      if (raw) list = [raw];
+    }
+    for (const item of list) {
+      const first = item.split(";")[0];
+      const eq = first.indexOf("=");
+      if (eq > 0) {
+        const name = first.slice(0, eq).trim();
+        const value = first.slice(eq + 1).trim();
+        if (value === "" || value === "deleted") this.map.delete(name);
+        else this.map.set(name, value);
+      }
+    }
+  }
+  loadString(str) {
+    for (const part of String(str).split(";")) {
+      const eq = part.indexOf("=");
+      if (eq > 0) {
+        this.map.set(part.slice(0, eq).trim(), part.slice(eq + 1).trim());
+      }
+    }
+  }
+  header() {
+    return [...this.map.entries()].map(([k, v]) => `${k}=${v}`).join("; ");
+  }
+  get size() {
+    return this.map.size;
+  }
+}
+
+// 免费版 Worker 单次调用子请求上限 50，扫描 chunk 必须省着用
+let subrequestCount = 0;
+const SCAN_BUDGET = 36; // 扫描最多用到这个数，给登录/签到 POST 留余量
+
+// ---------- 基础请求 ----------
+async function req(jar, path, options = {}) {
+  subrequestCount++;
+  const url = path.startsWith("http") ? path : BASE + path;
+  const headers = {
+    "User-Agent": UA,
+    Accept:
+      options.accept ||
+      "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "zh-CN,zh;q=0.9",
+    ...(options.headers || {}),
+  };
+  const cookie = jar.header();
+  if (cookie) headers.Cookie = cookie;
+
+  let res;
+  try {
+    res = await fetch(url, {
+      method: options.method || "GET",
+      headers,
+      body: options.body,
+      redirect: "manual",
+    });
+  } catch (e) {
+    if (/too many subrequests/i.test(e.message)) {
+      throw new CheckinError(
+        "subrequest_limit",
+        `子请求超限（免费版单次上限 50），在请求 ${path} 时触发`
+      );
+    }
+    throw new CheckinError("network", `请求 ${path} 网络失败：${e.message}`);
+  }
+  jar.setFromHeaders(res.headers);
+  const text = await res.text();
+
+  if (
+    (res.status === 403 || res.status === 503) &&
+    /just a moment|cf-challenge|attention required|challenges\.cloudflare\.com/i.test(
+      text
+    )
+  ) {
+    throw new CheckinError(
+      "cf_shield",
+      "被 re0.me 的 Cloudflare 盾拦下了（Just a moment）。纯 Worker 过不了盾，" +
+        "请改用 RE0_COOKIE 兜底：浏览器登录 re0.me 后复制 Cookie 填到后台机密。"
+    );
+  }
+  return { status: res.status, headers: res.headers, text, url };
+}
+
+// GET 跟随重定向（手动，沿途收集 Cookie），返回最终页
+async function getPage(jar, path) {
+  let current = path;
+  for (let hop = 0; hop < 6; hop++) {
+    const r = await req(jar, current);
+    if ([301, 302, 303, 307, 308].includes(r.status)) {
+      const loc = r.headers.get("location");
+      if (!loc) return { ...r, finalPath: current };
+      current = new URL(loc, BASE).pathname + new URL(loc, BASE).search;
+      continue;
+    }
+    return { ...r, finalPath: current };
+  }
+  throw new CheckinError("redirect_loop", `访问 ${path} 重定向次数过多`);
+}
+
+// ---------- 从页面 chunk 里动态找 Server Action ID ----------
+function extractChunkUrls(html) {
+  const urls = new Set();
+  const re = /(?:_next\/)?static\/chunks\/[^"'\\\s<>]+?\.js/g;
+  for (const m of html.matchAll(re)) {
+    const p = m[0].startsWith("_next/") ? m[0] : `_next/${m[0]}`;
+    urls.add(`${BASE}/${p}`);
+  }
+  // Server Action 引用基本都在 page/layout chunk 里，优先扫它们；
+  // polyfill/webpack 里不可能有，直接跳过，省子请求
+  const score = (u) => {
+    if (/polyfill|webpack/.test(u)) return 99;
+    if (/\/page[-.]/.test(u) || /\/app\/page/.test(u)) return 0;
+    if (/layout/.test(u)) return 1;
+    if (/\/app\//.test(u)) return 2;
+    if (/framework|main-app/.test(u)) return 8;
+    return 3;
+  };
+  return [...urls]
+    .filter((u) => score(u) < 99)
+    .sort((a, b) => score(a) - score(b))
+    .slice(0, 40);
+}
+
+function findActionId(text, actionName) {
+  const re = new RegExp(
+    `createServerReference(?:\\)|\\s*)\\s*\\(\\s*["']([^"']+)["'][^;]{0,800}?,\\s*["']${actionName}["']\\s*\\)`
+  );
+  const m = text.match(re);
+  return m ? m[1] : null;
+}
+
+// 扫描 chunk 找 Server Action ID。names[0] 是主目标，找到就停；
+// 其余名字顺路捡（比如扫登录页时顺手把 checkIn 也捡到，省一轮扫描）
+async function scanActions(jar, html, names, referer, stopOnAny = false) {
+  const found = {};
+  for (const n of names) {
+    const id = findActionId(html, n);
+    if (id) found[n] = id;
+  }
+  if (found[names[0]] || (stopOnAny && Object.keys(found).length)) return found;
+  const chunks = extractChunkUrls(html);
+  const BATCH = 3;
+  for (let i = 0; i < chunks.length; i += BATCH) {
+    if (subrequestCount > SCAN_BUDGET) break;
+    const batch = chunks.slice(i, i + BATCH);
+    const texts = await Promise.all(
+      batch.map(async (u) => {
+        try {
+          const r = await req(jar, u, {
+            accept: "*/*",
+            headers: { Referer: referer },
+          });
+          return r.status === 200 ? r.text : "";
+        } catch {
+          return "";
+        }
+      })
+    );
+    for (const t of texts) {
+      for (const n of names) {
+        if (!found[n]) {
+          const id = findActionId(t, n);
+          if (id) found[n] = id;
+        }
+      }
+    }
+    if (found[names[0]] || (stopOnAny && Object.keys(found).length)) return found;
+  }
+  return found;
+}
+
+async function scanActionId(jar, html, actionName, referer) {
+  const found = await scanActions(jar, html, [actionName], referer);
+  return found[actionName] || null;
+}
+
+// ---------- 登录 ----------
+async function login(env, jar) {
+  const username = (env.RE0_USERNAME || "").trim();
+  // 去掉粘贴时带进来的首尾空白/换行（密码中间的空格保留）
+  const password = (env.RE0_PASSWORD || "").trim();
+  if (!username || !password) {
+    throw new CheckinError(
+      "no_credentials",
+      "后台没配 RE0_USERNAME / RE0_PASSWORD（设置 -> 变量和机密）"
+    );
+  }
+
+  const page = await getPage(jar, "/login");
+  if (page.status !== 200) {
+    throw new CheckinError(
+      "login_page",
+      `打开登录页失败，HTTP ${page.status}`
+    );
+  }
+  const found = await scanActions(jar, page.text, ["login", "checkIn", "signIn"], `${BASE}/login`);
+  const actionId = found.login;
+  if (!actionId) {
+    throw new CheckinError(
+      "action_not_found",
+      "登录页里没找到 login 的 Server Action ID，站点结构可能改了"
+    );
+  }
+
+  const r = await req(jar, "/login", {
+    method: "POST",
+    accept: "text/x-component",
+    headers: {
+      "Content-Type": "text/plain;charset=UTF-8",
+      Origin: BASE,
+      Referer: `${BASE}/login`,
+      "Next-Action": actionId,
+    },
+    body: JSON.stringify([{ username, password }, "/"]),
+  });
+
+  // 注意：登录成功的 RSC 响应里也嵌着页面文案包，包含「用户名或密码错误」
+  // 这类字符串，不能只靠字符串判断失败。拿到 token/refresh_token/hdh_uid
+  // 这类会话 Cookie，或被重定向到非登录页，才是登录成功的可靠信号。
+  const hasSession =
+    jar.map.has("token") ||
+    jar.map.has("refresh_token") ||
+    jar.map.has("hdh_uid");
+  const redirectTo = r.headers.get("location") || "";
+  const errIdx = r.text.search(/用户名或密码错误|密码错误|账号不存在|用户不存在/);
+  const debug = {
+    loginHttpStatus: r.status,
+    actionIdPrefix: actionId.slice(0, 8),
+    usernameLooksLikeEmail: username.includes("@"),
+    usernameLength: username.length,
+    passwordLength: password.length,
+    cookieNames: [...jar.map.keys()],
+    hasSessionCookie: hasSession,
+    redirectTo: redirectTo || null,
+    responseSnippet: redact(
+      errIdx >= 0 ? r.text.slice(Math.max(0, errIdx - 200), errIdx + 300) : r.text,
+      [username, password]
+    ),
+  };
+  if (hasSession) return { checkInActionId: found.checkIn || found.signIn || null };
+  if (
+    [301, 302, 303, 307, 308].includes(r.status) &&
+    redirectTo &&
+    !redirectTo.includes("/login")
+  ) {
+    return { checkInActionId: found.checkIn || found.signIn || null };
+  }
+  if (errIdx >= 0) {
+    throw new CheckinError("bad_credentials", "用户名或密码错误", debug);
+  }
+  if (/请求参数错误/.test(r.text)) {
+    throw new CheckinError(
+      "login_param",
+      "登录请求参数错误，站点登录接口可能改了",
+      debug
+    );
+  }
+  if (r.status >= 400) {
+    throw new CheckinError("login_http", `登录请求 HTTP ${r.status}`, debug);
+  }
+  // 成功与否不在这里下结论，交给后面的首页/签到验证登录态
+  return { checkInActionId: found.checkIn || found.signIn || null };
+}
+
+// ---------- 用现有登录态签到 ----------
+async function checkinWithSession(env, jar, knownActionId) {
+  const home = await getPage(jar, "/");
+  if (home.finalPath.startsWith("/login")) {
+    throw new CheckinError("auth_required", "登录态无效（被跳回登录页）");
+  }
+  if (home.status !== 200) {
+    throw new CheckinError("home_http", `打开首页失败，HTTP ${home.status}`);
+  }
+
+  let actionId = knownActionId || null;
+  if (!actionId) {
+    const f = await scanActions(
+      jar, home.text, ["checkIn", "signIn", "checkin", "dailyCheckIn"], `${BASE}/`, true
+    );
+    actionId = f.checkIn || f.signIn || f.checkin || f.dailyCheckIn || null;
+  }
+  if (!actionId && subrequestCount <= SCAN_BUDGET) {
+    // 兜底：有些版本签到按钮在账号页，再扫一遍
+    try {
+      const acct = await getPage(jar, "/manager/account");
+      if (!acct.finalPath.startsWith("/login")) {
+        const f = await scanActions(
+          jar, acct.text, ["checkIn", "signIn", "checkin", "dailyCheckIn"],
+          `${BASE}/manager/account`, true
+        );
+        actionId = f.checkIn || f.signIn || f.checkin || f.dailyCheckIn || null;
+      }
+    } catch {
+      // 子请求不够或账号页打不开时，落到下面的 action_not_found
+    }
+  }
+  if (!actionId) {
+    throw new CheckinError(
+      "action_not_found",
+      "页面里没找到 checkIn 的 Server Action ID，站点结构可能改了，或登录态其实已失效",
+      { subrequestCount }
+    );
+  }
+
+  const gamble = String(env.RE0_GAMBLE || "").toLowerCase() === "true";
+  const r = await req(jar, "/", {
+    method: "POST",
+    accept: "text/x-component",
+    headers: {
+      "Content-Type": "text/plain;charset=UTF-8",
+      Origin: BASE,
+      Referer: `${BASE}/`,
+      "Next-Action": actionId,
+    },
+    body: JSON.stringify([gamble, "$undefined"]),
+  });
+
+  if (/action_proof_challenge_failed/.test(r.text)) {
+    throw new CheckinError(
+      "proof_failed",
+      "签到被站点的 action proof 验证拦下（action_proof_challenge_failed），" +
+        "纯服务端请求过不了这一关，需要浏览器环境或站点放宽后再试"
+    );
+  }
+  // RSC 响应里嵌着整页文案，裸字符串会误报；只认 message 字段里的签到文案
+  const messages = [...r.text.matchAll(/"message"\s*:\s*"([^"]+)"/g)].map(
+    (m) => m[1]
+  );
+  const msg =
+    messages.find((m) => /签到|积分/.test(m)) || messages[0] || "";
+  const desc =
+    (r.text.match(/"description"\s*:\s*"([^"]+)"/) || [])[1] || "";
+  const already = /已经签到过了|明天再来/.test(msg);
+  const success = /"success"\s*:\s*true/.test(r.text) || already;
+
+  if (!success) {
+    if (/请先登录|未登录|unauthorized/i.test(r.text)) {
+      throw new CheckinError("auth_required", "签到时提示未登录");
+    }
+    throw new CheckinError(
+      "checkin_failed",
+      `签到未成功（HTTP ${r.status}）${msg ? `：${msg}` : ""}`
+    );
+  }
+
+  // 顺手读账号信息（积分/总签到天数），读不到不影响签到结果
+  let account = null;
+  try {
+    const acct = await getPage(jar, "/manager/account");
+    const pick = (re) => (acct.text.match(re) || [])[1] || null;
+    account = {
+      nickname: pick(/\\?"nickname\\?"\s*:\s*\\?"([^"\\]+)\\?"/),
+      points: pick(/\\?"points\\?"\s*:\s*(\d+)/),
+      signinDaysTotal: pick(/\\?"signin_days_total\\?"\s*:\s*(\d+)/),
+    };
+    if (!account.nickname && !account.points) account = null;
+  } catch {
+    account = null;
+  }
+
+  return {
+    ok: true,
+    alreadyChecked: already,
+    gamble,
+    message: msg || (already ? "今天已经签到过了" : "签到成功"),
+    description: desc || null,
+    account,
+  };
+}
+
+// ---------- 主流程 ----------
+async function run(env) {
+  subrequestCount = 0;
+  const startedAt = new Date().toISOString();
+  try {
+    let result = null;
+    let via = null;
+
+    if (env.RE0_COOKIE) {
+      const jar = new CookieJar();
+      jar.loadString(env.RE0_COOKIE);
+      try {
+        result = await checkinWithSession(env, jar);
+        via = "cookie";
+      } catch (e) {
+        if (e.code !== "auth_required" && e.code !== "action_not_found") {
+          throw e;
+        }
+        // Cookie 失效，落到账号密码登录
+      }
+    }
+
+    if (!result) {
+      const jar = new CookieJar();
+      const { checkInActionId } = await login(env, jar);
+      result = await checkinWithSession(env, jar, checkInActionId);
+      via = "password";
+    }
+
+    return { ...result, via, startedAt, finishedAt: new Date().toISOString() };
+  } catch (e) {
+    return {
+      ok: false,
+      code: e.code || "unknown",
+      error: e.message || String(e),
+      ...(e.debug ? { debug: e.debug } : {}),
+      startedAt,
+      finishedAt: new Date().toISOString(),
+    };
+  }
+}
+
+// 诊断用：抓登录页 chunk，看站点现在有哪些 Server Action、
+// 登录时到底组装了什么字段（只读公开 JS，不涉及账号密码）
+async function debugLoginPage() {
+  const jar = new CookieJar();
+  const page = await getPage(jar, "/login");
+  const chunks = extractChunkUrls(page.text);
+  const actions = [];
+  const snippets = [];
+  const actionRe =
+    /createServerReference(?:\)|\s*)\s*\(\s*["']([^"']+)["'][^;]{0,800}?,\s*["']([A-Za-z0-9_]+)["']\s*\)/g;
+
+  const BATCH = 4;
+  for (let i = 0; i < chunks.length; i += BATCH) {
+    const batch = chunks.slice(i, i + BATCH);
+    const texts = await Promise.all(
+      batch.map(async (u) => {
+        try {
+          const r = await req(jar, u, {
+            accept: "*/*",
+            headers: { Referer: `${BASE}/login` },
+          });
+          return r.status === 200 ? r.text : "";
+        } catch {
+          return "";
+        }
+      })
+    );
+    batch.forEach((u, idx) => {
+      const t = texts[idx];
+      if (!t) return;
+      for (const m of t.matchAll(actionRe)) {
+        actions.push({ name: m[2], idPrefix: m[1].slice(0, 8) });
+      }
+      if (snippets.length < 8) {
+        for (const kw of ["username", "turnstile", "proof"]) {
+          let pos = t.toLowerCase().indexOf(kw);
+          let count = 0;
+          while (pos >= 0 && count < 2 && snippets.length < 8) {
+            snippets.push({
+              chunk: u.split("/").pop(),
+              around: kw,
+              text: t.slice(Math.max(0, pos - 250), pos + 350),
+            });
+            count++;
+            pos = t.toLowerCase().indexOf(kw, pos + kw.length);
+          }
+        }
+      }
+    });
+  }
+  return {
+    ok: true,
+    version: VERSION,
+    loginPageStatus: page.status,
+    finalPath: page.finalPath,
+    chunkCount: chunks.length,
+    actions,
+    snippets,
+  };
+}
+
+async function notifyTelegram(env, result) {
+  if (!env.TG_BOT_TOKEN || !env.TG_CHAT_ID) return;
+  const lines = result.ok
+    ? [
+        `RE0 签到${result.alreadyChecked ? "（今日已签）" : "成功"}`,
+        result.message,
+        result.description || "",
+        result.account
+          ? `积分 ${result.account.points ?? "?"}，总签到 ${result.account.signinDaysTotal ?? "?"} 天`
+          : "",
+      ]
+    : ["RE0 签到失败", result.error];
+  try {
+    await fetch(
+      `https://api.telegram.org/bot${env.TG_BOT_TOKEN}/sendMessage`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          chat_id: env.TG_CHAT_ID,
+          text: lines.filter(Boolean).join("\n"),
+        }),
+      }
+    );
+  } catch {
+    // 通知失败不影响签到本身
+  }
+}
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data, null, 2), {
+    status,
+    headers: { "Content-Type": "application/json;charset=UTF-8" },
+  });
+}
+
+export default {
+  async scheduled(event, env, ctx) {
+    const result = await run(env);
+    console.log("[re0-checkin]", JSON.stringify(result));
+    ctx.waitUntil(notifyTelegram(env, result));
+  },
+
+  async fetch(request, env) {
+    const url = new URL(request.url);
+
+    if (url.pathname === "/health") {
+      return json({
+        ok: true,
+        version: VERSION,
+        usernameConfigured: Boolean(env.RE0_USERNAME),
+        passwordConfigured: Boolean(env.RE0_PASSWORD),
+        cookieConfigured: Boolean(env.RE0_COOKIE),
+        runTokenConfigured: Boolean(env.RUN_TOKEN),
+        gamble: String(env.RE0_GAMBLE || "").toLowerCase() === "true",
+      });
+    }
+
+    if (url.pathname === "/run" || url.pathname === "/debug") {
+      if (!env.RUN_TOKEN) {
+        return json(
+          { ok: false, error: "没配 RUN_TOKEN，手动触发已禁用" },
+          403
+        );
+      }
+      const token =
+        url.searchParams.get("token") ||
+        (request.headers.get("authorization") || "").replace(/^Bearer\s+/i, "");
+      if (token !== env.RUN_TOKEN) {
+        return json({ ok: false, error: "token 不对" }, 403);
+      }
+      if (url.pathname === "/debug") {
+        try {
+          return json(await debugLoginPage());
+        } catch (e) {
+          return json(
+            { ok: false, code: e.code || "unknown", error: e.message },
+            502
+          );
+        }
+      }
+      const result = await run(env);
+      console.log("[re0-checkin manual]", JSON.stringify(result));
+      await notifyTelegram(env, result);
+      return json(result, result.ok ? 200 : 502);
+    }
+
+    return new Response(
+      "RE0 每日登录+签到 Worker v4\n" +
+        "GET /health  查看配置状态\n" +
+        "GET /run?token=RUN_TOKEN  手动跑一次\n" +
+        "GET /debug?token=RUN_TOKEN  诊断登录页结构\n" +
+        "定时靠 Cron 触发器：0 0 * * *（北京时间每天 08:00）\n",
+      { headers: { "Content-Type": "text/plain;charset=UTF-8" } }
+    );
+  },
+};
