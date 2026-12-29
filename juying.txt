@@ -1,0 +1,335 @@
+// 聚影 (jying.top) 每日签到 Worker v1
+//
+// 单文件，粘贴到 Cloudflare Worker 部署即可，不需要 KV/D1/R2。
+// 走聚影官方开发者手册「个人接入」接口，不模拟网页登录、不用账号密码/Cookie：
+//   鉴权：请求头 X-API-Key: <个人 API Key>
+//   签到：POST /api/key/v1/checkin/do/    请求体必须是空 JSON {}
+//   状态：GET  /api/key/v1/checkin/stats/
+//   手册：https://jying.top/api-developer-guide#personal-access
+// 不要改成模拟网页前端私有接口（/api/app/...），已有账号因此被封禁的反馈。
+//
+// 后台配置（Worker -> 设置 -> 变量和机密）：
+//   JYING_API_KEY  必填，个人 API Key（机密）。获取：登录聚影验证邮箱后，
+//                  到「个人首页 · 接入」https://jying.top/profile/?tab=api-access 查看。
+//                  多账号用英文逗号或换行分隔多个 Key，会依次串行签到。
+//   RUN_TOKEN      建议填，手动触发 /run、/stats 时的口令（机密）；不填则手动触发禁用
+//   JYING_BASE_URL 可选，默认 https://jying.top（国内路线）
+//                  海外路线填 https://www.jying.top，接口一致
+//   TG_BOT_TOKEN   可选，填了且同时填 TG_CHAT_ID 时，结果推送到 Telegram
+//   TG_CHAT_ID     可选，同上
+//
+// 定时：Worker -> 设置 -> 触发器 -> Cron 触发器，添加：
+//   0 0 * * *        （UTC 0 点 = 北京时间早上 8 点，每天一次）
+// 每天一次就够，不要高频调用：官方对异常调用渐进处罚，
+// 首次暂停 1 小时、第二次 1 天、第三次永久停用 Key。
+//
+// 手动测试：部署后访问
+//   https://你的Worker域名/health          看配置是否齐全（不泄露内容）
+//   https://你的Worker域名/stats?token=你的RUN_TOKEN   只查签到状态，不签到
+//   https://你的Worker域名/run?token=你的RUN_TOKEN     立刻跑一次签到
+
+const DEFAULT_BASE = "https://jying.top";
+const STATS_PATH = "/api/key/v1/checkin/stats/";
+const CHECKIN_PATH = "/api/key/v1/checkin/do/";
+const VERSION = 1;
+
+class CheckinError extends Error {
+  constructor(code, message, debug) {
+    super(message);
+    this.code = code;
+    this.debug = debug || null;
+  }
+}
+
+// 日志/结果里只显示 Key 头尾，避免完整 Key 外泄
+function mask(key) {
+  return key.length > 8 ? `${key.slice(0, 4)}***${key.slice(-4)}` : "***";
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function beijingNow() {
+  return new Date().toLocaleString("zh-CN", {
+    timeZone: "Asia/Shanghai",
+    hour12: false,
+  });
+}
+
+function getKeys(env) {
+  return String(env.JYING_API_KEY || "")
+    .replace(/\n/g, ",")
+    .split(",")
+    .map((k) => k.trim())
+    .filter(Boolean);
+}
+
+function getBase(env) {
+  return String(env.JYING_BASE_URL || DEFAULT_BASE).trim().replace(/\/+$/, "");
+}
+
+// ---------- 基础请求 ----------
+
+async function api(env, apiKey, method, path) {
+  const url = getBase(env) + path;
+  const headers = {
+    "X-API-Key": apiKey,
+    Accept: "application/json",
+  };
+  let body;
+  if (method === "POST") {
+    headers["Content-Type"] = "application/json";
+    body = "{}"; // 官方要求：请求体必须是空 JSON 对象，且不能带查询参数
+  }
+
+  let res;
+  try {
+    res = await fetch(url, { method, headers, body });
+  } catch (e) {
+    throw new CheckinError("network", `请求 ${path} 网络失败：${e.message}`);
+  }
+
+  const text = await res.text();
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    data = text.trim().slice(0, 500);
+  }
+  return { status: res.status, data, retryAfter: res.headers.get("Retry-After") };
+}
+
+function describe(data) {
+  if (data && typeof data === "object") {
+    for (const field of ["message", "msg", "detail", "error"]) {
+      if (data[field]) return String(data[field]);
+    }
+    return JSON.stringify(data).slice(0, 500);
+  }
+  return String(data || "").slice(0, 500);
+}
+
+// 把常见错误翻译成人话，返回 { code, message }
+function explainError(status, data, retryAfter) {
+  const text = describe(data);
+  const low = text.toLowerCase();
+  if (status === 401 || (low.includes("invalid") && low.includes("key"))) {
+    return {
+      code: "invalid_key",
+      message: `API Key 无效或已失效（HTTP ${status}）：${text}。请到聚影「个人首页 · 接入」确认 Key。`,
+    };
+  }
+  if (low.includes("api_key_disabled")) {
+    return {
+      code: "key_disabled",
+      message: `API Key 已被停用（HTTP ${status}）：${text}。需到聚影「个人首页 · 接入」提交申诉。`,
+    };
+  }
+  if (low.includes("cooldown")) {
+    return {
+      code: "key_cooldown",
+      message:
+        `API Key 处于冷却期（HTTP ${status}）：${text}。` +
+        (retryAfter ? `按官方 Retry-After 等 ${retryAfter} 秒后自动恢复，` : "等冷却结束再跑，") +
+        "不要反复重试。",
+    };
+  }
+  if (status === 429) {
+    return {
+      code: "rate_limited",
+      message:
+        `请求太频繁被限流（HTTP 429）：${text}。` +
+        (retryAfter ? `官方建议 ${retryAfter} 秒后再试。` : "稍后再试。"),
+    };
+  }
+  return { code: "http_error", message: `接口返回 HTTP ${status}：${text}` };
+}
+
+// 官方返回字段整理成统一结果
+function summarize(data, alreadyChecked) {
+  const d = data && typeof data === "object" ? data : {};
+  return {
+    alreadyChecked: Boolean(alreadyChecked),
+    message:
+      d.message ||
+      (alreadyChecked ? "今天已经签到过了" : "签到成功"),
+    pointsAwarded: d.points_awarded ?? null,
+    totalCheckinDays: d.total_checkin_days ?? null,
+    todayCheckinCount: d.today_checkin_count ?? null,
+    lastCheckinDate: d.last_checkin_date ?? null,
+  };
+}
+
+// ---------- 单账号签到 ----------
+
+async function checkinOne(env, apiKey, statsOnly) {
+  const account = mask(apiKey);
+
+  // 1) 先查状态（顺便验证 Key 是否可用）
+  const stats = await api(env, apiKey, "GET", STATS_PATH);
+  if (stats.status !== 200) {
+    const { code, message } = explainError(stats.status, stats.data, stats.retryAfter);
+    // Key 无效/停用/冷却/限流时再签也是白搭，直接停；其他错误也如实报，不盲签
+    throw new CheckinError(code, `查询签到状态失败：${message}`);
+  }
+
+  const already =
+    stats.data && typeof stats.data === "object" && stats.data.checked_in_today === true;
+
+  if (statsOnly) {
+    const s = summarize(stats.data, already);
+    if (!stats.data.message) s.message = already ? "今日已签到" : "今日未签到";
+    return { account, ok: true, ...s, statsOnly: true };
+  }
+  if (already) {
+    return { account, ok: true, ...summarize(stats.data, true) };
+  }
+
+  // 2) 执行签到（只发一次，失败不自动连环重试，避免触发冷却）
+  await sleep(1000); // 请求之间留 1 秒间隔
+  const r = await api(env, apiKey, "POST", CHECKIN_PATH);
+
+  if (r.status === 200) {
+    return { account, ok: true, ...summarize(r.data, false) };
+  }
+  // 当天重复签到官方返回 400 并带已签到状态，按已签到处理，不算失败
+  if (r.data && typeof r.data === "object" && r.data.checked_in_today === true) {
+    return { account, ok: true, ...summarize(r.data, true) };
+  }
+  const { code, message } = explainError(r.status, r.data, r.retryAfter);
+  throw new CheckinError(code, `签到失败：${message}`);
+}
+
+// ---------- 主流程 ----------
+
+async function run(env, statsOnly = false) {
+  const startedAt = beijingNow();
+  const keys = getKeys(env);
+
+  if (!keys.length) {
+    return {
+      ok: false,
+      code: "no_api_key",
+      error: "后台没配 JYING_API_KEY（设置 -> 变量和机密）",
+      startedAt,
+      finishedAt: beijingNow(),
+    };
+  }
+
+  const accounts = [];
+  for (let i = 0; i < keys.length; i++) {
+    if (i) await sleep(2000); // 多账号串行，账号之间留间隔
+    try {
+      accounts.push(await checkinOne(env, keys[i], statsOnly));
+    } catch (e) {
+      accounts.push({
+        account: mask(keys[i]),
+        ok: false,
+        code: e.code || "unknown",
+        error: e.message || String(e),
+        ...(e.debug ? { debug: e.debug } : {}),
+      });
+    }
+  }
+
+  const okCount = accounts.filter((a) => a.ok).length;
+  return {
+    ok: okCount === accounts.length,
+    statsOnly,
+    summary: `${okCount}/${accounts.length} 个账号成功`,
+    accounts,
+    startedAt,
+    finishedAt: beijingNow(),
+  };
+}
+
+async function notifyTelegram(env, result) {
+  if (!env.TG_BOT_TOKEN || !env.TG_CHAT_ID) return;
+
+  const lines = [`聚影签到${result.ok ? "完成" : "有失败"}（${result.summary || ""}）`];
+  if (result.accounts) {
+    for (const a of result.accounts) {
+      lines.push(
+        a.ok
+          ? `[${a.account}] ${a.alreadyChecked ? "今日已签" : "签到成功"}：${a.message}` +
+              (a.totalCheckinDays != null ? `，累计 ${a.totalCheckinDays} 天` : "")
+          : `[${a.account}] 失败：${a.error}`
+      );
+    }
+  } else if (result.error) {
+    lines.push(result.error);
+  }
+
+  try {
+    await fetch(`https://api.telegram.org/bot${env.TG_BOT_TOKEN}/sendMessage`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        chat_id: env.TG_CHAT_ID,
+        text: lines.filter(Boolean).join("\n"),
+      }),
+    });
+  } catch {
+    // 通知失败不影响签到本身
+  }
+}
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data, null, 2), {
+    status,
+    headers: { "Content-Type": "application/json;charset=UTF-8" },
+  });
+}
+
+export default {
+  async scheduled(event, env, ctx) {
+    const result = await run(env);
+    console.log("[juying-checkin]", JSON.stringify(result));
+    ctx.waitUntil(notifyTelegram(env, result));
+  },
+
+  async fetch(request, env) {
+    const url = new URL(request.url);
+
+    if (url.pathname === "/health") {
+      return json({
+        ok: true,
+        version: VERSION,
+        apiKeyConfigured: getKeys(env).length > 0,
+        accountCount: getKeys(env).length,
+        runTokenConfigured: Boolean(env.RUN_TOKEN),
+        baseUrl: getBase(env),
+        telegramConfigured: Boolean(env.TG_BOT_TOKEN && env.TG_CHAT_ID),
+        beijingTime: beijingNow(),
+      });
+    }
+
+    if (url.pathname === "/run" || url.pathname === "/stats") {
+      if (!env.RUN_TOKEN) {
+        return json({ ok: false, error: "没配 RUN_TOKEN，手动触发已禁用" }, 403);
+      }
+      const token =
+        url.searchParams.get("token") ||
+        (request.headers.get("authorization") || "").replace(/^Bearer\s+/i, "");
+      if (token !== env.RUN_TOKEN) {
+        return json({ ok: false, error: "token 不对" }, 403);
+      }
+
+      const statsOnly = url.pathname === "/stats";
+      const result = await run(env, statsOnly);
+      console.log("[juying-checkin manual]", JSON.stringify(result));
+      if (!statsOnly) await notifyTelegram(env, result);
+      return json(result, result.ok ? 200 : 502);
+    }
+
+    return new Response(
+      "聚影每日签到 Worker v1\n" +
+        "GET /health  查看配置状态\n" +
+        "GET /stats?token=你的RUN_TOKEN  只查签到状态\n" +
+        "GET /run?token=你的RUN_TOKEN  手动跑一次签到\n" +
+        "定时靠 Cron 触发器：0 0 * * *（北京时间每天 08:00）\n",
+      { headers: { "Content-Type": "text/plain;charset=UTF-8" } }
+    );
+  },
+};
